@@ -299,17 +299,20 @@ async function startBot() {
     }
   });
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-    const m = messages[0];
-    if (!m || !m.message) return;
-    if (m.key.fromMe) {
-      // Only react to commands typed in "Message yourself" (own chat); ignore everything else sent from this account
-      const mine = [sock.user?.id, sock.user?.lid].filter(Boolean).map(numOf);
-      if (!mine.includes(numOf(m.key.remoteJid))) return;
-      const t = m.message.conversation || m.message.extendedTextMessage?.text || '';
-      if (!t.trim().startsWith('!')) return;
+    for (const m of messages) {
+      if (!m || !m.message) continue;
+      const ts = Number(m.messageTimestamp) || 0;
+      const fresh = Date.now() / 1000 - ts < 120; // ignore old/history messages
+      const t = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
+      if (m.key.fromMe) {
+        // Only react to commands typed in "Message yourself"; ignore everything else sent from this account
+        const mine = [sock.user?.id, sock.user?.lid].filter(Boolean).map(numOf);
+        const inSelfChat = mine.includes(numOf(m.key.remoteJid));
+        console.log('SELF MSG', { type, jid: m.key.remoteJid, mine, inSelfChat, fresh, t: t.slice(0, 30) });
+        if (!inSelfChat || !fresh || !t.startsWith('!')) continue;
+      } else if (type !== 'notify') continue;
+      try { await handle(m); } catch (e) { console.error('Handler error:', e); }
     }
-    try { await handle(m); } catch (e) { console.error('Handler error:', e); }
   });
 }
 
