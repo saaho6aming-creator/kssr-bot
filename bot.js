@@ -14,6 +14,9 @@ const CFG = {
   tz: process.env.TZ_NAME || 'Asia/Kathmandu',
   trophy: process.env.TROPHY_LINK || 'https://kssrcuptrophy.netlify.app/?board=main',
   points: process.env.POINTS_LINK || 'https://kssrleaguestanding.netlify.app',
+  firebaseUrl: process.env.FIREBASE_URL || 'https://kssrpointstable-default-rtdb.asia-southeast1.firebasedatabase.app/standings.json',
+  groupJid: process.env.GROUP_JID || '',
+  firebaseSecret: process.env.FIREBASE_SECRET || '', // optional: lets the bot write even if you lock Firebase rules
 };
 
 // ---------- DATABASE (JSON file, saved after every change) ----------
@@ -94,15 +97,84 @@ function standings() {
   return Object.values(rows).sort((x, y) => y.pts - x.pts || (y.gf - y.ga) - (x.gf - x.ga) || y.gf - x.gf || x.team.localeCompare(y.team));
 }
 
-function tableText() {
-  const rows = standings();
-  if (!rows.length) return 'No teams registered yet.';
+function fmtTable(rows) {
+  if (!rows.length) return 'No teams yet.';
   const head = 'POS TEAM            P  W  D  L  GD PTS';
   const body = rows.map((r, i) => {
     const gd = r.gf - r.ga;
-    return `${String(i + 1).padStart(2)}. ${r.team.slice(0, 14).padEnd(14)} ${String(r.p).padStart(2)} ${String(r.w).padStart(2)} ${String(r.d).padStart(2)} ${String(r.l).padStart(2)} ${(gd > 0 ? '+' : '') + gd}`.padEnd(41) + String(r.pts).padStart(3);
+    return `${String(i + 1).padStart(2)}. ${r.team.slice(0, 14).padEnd(14)} ${String(r.p).padStart(2)} ${String(r.w).padStart(2)} ${String(r.d).padStart(2)} ${String(r.l).padStart(2)} ${((gd > 0 ? '+' : '') + gd).padStart(3)} ${String(r.pts).padStart(3)}`;
   });
   return '```' + head + '\n' + body.join('\n') + '```';
+}
+const tableText = () => fmtTable(standings());
+
+// ---------- WEBSITE TABLE (Firebase) - the website is the source of truth ----------
+function normRow(t) {
+  const w = +t.w || 0, d = +t.d || 0, l = +t.l || 0, gf = +t.gf || 0, ga = +t.ga || 0;
+  return { team: String(t.name || '?'), p: w + d + l, w, d, l, gf, ga, pts: t.ptsManual !== undefined ? (+t.ptsManual || 0) : w * 3 + d };
+}
+function fetchSite() {
+  return new Promise((resolve, reject) => {
+    require('https').get(CFG.firebaseUrl, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(d);
+          if (j && j.error) return reject(new Error(j.error));
+          const rows = (Array.isArray(j) ? j : Object.values(j || {})).filter(Boolean).map(normRow);
+          rows.sort((a, b) => b.pts - a.pts || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf);
+          resolve(rows);
+        } catch (e) { reject(e); }
+      });
+    }).on('error', reject).setTimeout(10000, function () { this.destroy(new Error('timeout')); });
+  });
+}
+function putSite(arr) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(CFG.firebaseUrl + (CFG.firebaseSecret ? '?auth=' + encodeURIComponent(CFG.firebaseSecret) : ''));
+    const body = JSON.stringify(arr);
+    const req = require('https').request(u, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => (res.statusCode >= 200 && res.statusCode < 300 ? resolve() : reject(new Error('Firebase ' + res.statusCode + ' ' + d.slice(0, 80)))));
+    });
+    req.on('error', reject);
+    req.setTimeout(10000, () => req.destroy(new Error('timeout')));
+    req.write(body); req.end();
+  });
+}
+// Builds the website table (same format your site uses) from the bot's players, results and deductions
+function buildSiteRows() {
+  return standings().map(r => {
+    const row = { name: r.team.toUpperCase(), p: r.p, w: r.w, d: r.d, l: r.l, gf: r.gf, ga: r.ga, gd: r.gf - r.ga, pts: r.pts };
+    if (db.deductions.some(d => d.team === r.team)) row.ptsManual = r.pts; // keeps point deductions on the site
+    return row;
+  });
+}
+async function syncSite() {
+  const rows = buildSiteRows();
+  if (!rows.length) return;
+  await putSite(rows);
+}
+async function syncNote() {
+  try { await syncSite(); return '\n\n📊 Website table updated automatically.'; }
+  catch (e) { console.error('syncSite:', e.message); return '\n\n⚠️ Could not update the website table: ' + e.message; }
+}
+const announceGroup = () => CFG.groupJid || db.announceGroup || '';
+let lastSiteHash = null, watcher = null;
+function startWatcher() {
+  if (watcher) return;
+  watcher = setInterval(async () => {
+    try {
+      const rows = await fetchSite();
+      const h = JSON.stringify(rows.map(r => [r.team, r.w, r.d, r.l, r.gf, r.ga, r.pts]));
+      if (lastSiteHash !== null && h !== lastSiteHash && isOnline && sock && announceGroup()) {
+        await sock.sendMessage(announceGroup(), { text: `🔔 *TABLE UPDATED*\n\n${fmtTable(rows)}\n🔗 ${CFG.points}` });
+      }
+      lastSiteHash = h;
+    } catch (e) { console.error('Site watch error:', e.message); }
+  }, 30000);
 }
 
 function fixturesText(list, title) {
@@ -123,7 +195,7 @@ const RULES = `🏆 *KSSR CUP - RULES & NOTICE* 🏆\nPlease read carefully\n\n1
 const WARNING = `⚠️ *KSSR CUP - WARNING RULES* ⚠️\n\n• No show without info = 3 POINTS deducted\n• Backing out 1 game = 2 POINTS deducted\n• Backing out more than two times = SUSPENDED next season\n• Wrong logo / Nepal flag = fix within 24 hrs or action will be taken\n\nPlay fair! Don't back out! ⚽`;
 const TROPHY = `🏆 *KSSR CUP - TROPHY INFO* 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${CFG.trophy}`;
 const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
-  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!openreg • !closereg\n!newseason 11\n!backup • !myid` : '');
+  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11\n!backup • !myid` : '');
 
 // ---------- WEB STATUS PAGE ----------
 let sock = null, isOnline = false, qrCode = null, attempts = 0;
@@ -164,7 +236,10 @@ async function handle(m) {
     case '!trophy': return reply(TROPHY);
     case '!points': return reply(`📊 Points Table:\n${CFG.points}\n\n🏆 Trophy Board:\n${CFG.trophy}\n\nType !table for the live table here.`);
     case '!myid': return reply(`Your ID: ${numOf(sender)}\nAdd this to the ADMINS setting to become admin.`);
-    case '!table': return reply(`📊 *KSSR CUP - SEASON ${db.season} TABLE*\n${tableText()}`);
+    case '!table': {
+      try { return reply(`📊 *KSSR LEAGUE STANDINGS*\n${fmtTable(await fetchSite())}\n🔗 ${CFG.points}`); }
+      catch (e) { console.error('fetchSite:', e.message); return reply(`📊 Could not read the website table right now, try again later.\n🔗 ${CFG.points}`); }
+    }
     case '!players': {
       const l = activePlayers();
       return reply(l.length ? `👥 *KSSR CUP PLAYERS (${l.length})*\n\n` + l.map((p, i) => `${i + 1}. ${p.team} - ${p.name}`).join('\n') : 'No players yet. Type !register Name | Team');
@@ -203,11 +278,16 @@ async function handle(m) {
   }
 
   // ----- Admin only -----
-  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup'];
+  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable'];
   if (!adminCmds.includes(cmd)) return;
   if (!admin) return reply('⛔ Admin only command.');
 
   switch (cmd) {
+    case '!synctable': return reply('🔄 Done.' + await syncNote());
+    case '!setgroup':
+      if (!from.endsWith('@g.us')) return reply('Type !setgroup inside the KSSR group.');
+      db.announceGroup = from; save();
+      return reply(`✅ This group will get a message every time the website table is saved.\n\n(Optional: set GROUP_JID=${from} on Render so it survives restarts.)`);
     case '!openreg': db.regOpen = true; save(); return reply('✅ Registration is OPEN.');
     case '!closereg': db.regOpen = false; save(); return reply('🔒 Registration is CLOSED.');
     case '!addplayer': {
@@ -221,7 +301,7 @@ async function handle(m) {
       p.active = false;
       db.fixtures = db.fixtures.filter(f => f.sa !== null || (f.a !== p.team && f.b !== p.team));
       save();
-      return reply(`🗑️ ${p.team} removed. Their unplayed matches were deleted.`);
+      return reply(`🗑️ ${p.team} removed. Their unplayed matches were deleted.${await syncNote()}`);
     }
     case '!genfixtures': {
       const per = parseInt((args.match(/^\d+$|^\d+(?=\s)/) || [])[0]) || db.perDay;
@@ -241,7 +321,7 @@ async function handle(m) {
       const flip = f.a !== t1.team;
       f.sa = flip ? +mt[3] : +mt[2]; f.sb = flip ? +mt[2] : +mt[3];
       save();
-      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}\n\n📊 *TABLE*\n${tableText()}`);
+      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}${await syncNote()}`);
     }
     case '!move': {
       const mt = args.match(/^(.+?)\s+vs\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$/i);
@@ -257,25 +337,26 @@ async function handle(m) {
       const t = mt && findTeam(mt[1]);
       if (!t) return reply('Use: !deduct Team 3 reason');
       db.deductions.push({ team: t.team, pts: +mt[2], reason: mt[3] || 'Rule violation', date: today() }); save();
-      return reply(`⚠️ ${mt[2]} point(s) deducted from *${t.team}*.\nReason: ${mt[3] || 'Rule violation'}`);
+      return reply(`⚠️ ${mt[2]} point(s) deducted from *${t.team}*.\nReason: ${mt[3] || 'Rule violation'}${await syncNote()}`);
     }
     case '!newseason': {
       const n = parseInt(args);
       if (!n) return reply('Use: !newseason 11');
       db.season = n; db.fixtures = []; db.deductions = []; db.regOpen = true; save();
-      return reply(`🎉 Season ${n} started. Players are kept, fixtures and points reset.\nRun !genfixtures when registration is done.`);
+      return reply(`🎉 Season ${n} started. Players are kept, fixtures and points reset.\nRun !genfixtures when registration is done.${await syncNote()}`);
     }
     case '!backup':
       return sock.sendMessage(from, { document: Buffer.from(JSON.stringify(db, null, 2)), mimetype: 'application/json', fileName: `kssr-backup-${today()}.json` });
   }
 }
 
-function finishRegister(sender, name, team, reply, byAdmin = false) {
+async function finishRegister(sender, name, team, reply, byAdmin = false) {
   if (sender) delete db.pending[sender];
   team = team.trim().slice(0, 25);
   if (!team) return reply('Team name cannot be empty.');
   if (activePlayers().some(p => p.team.toLowerCase() === team.toLowerCase())) { save(); return reply('❌ That team name is already taken. Send a different one.'); }
   db.players.push({ id: sender, name, team, active: true, joined: today() }); save();
+  await syncSite().catch(e => console.error('syncSite:', e.message));
   const late = db.fixtures.length ? '\n\nAn admin will add your matches soon.' : '';
   return reply(`✅ *REGISTRATION DONE* ✅\n\n👤 ${name}\n🛡️ Team: *${team}*\n👥 Total teams: ${activePlayers().length}${late}\n\n🏆 Trophy Board:\n${CFG.trophy}\n\nStay active! ⚽`);
 }
@@ -289,7 +370,7 @@ async function startBot() {
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async u => {
     if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
-    if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); }
+    if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); startWatcher(); }
     if (u.connection === 'close') {
       isOnline = false; sock = null;
       const code = u.lastDisconnect?.error?.output?.statusCode;
