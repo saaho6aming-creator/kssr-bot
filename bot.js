@@ -1,85 +1,318 @@
+// KSSR CUP BOT v2 - dynamic players, auto fixtures, results, live table, admin tools
 const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 const express = require('express');
 const fs = require('fs');
+const path = require('path');
 const qrcode = require('qrcode');
-const app = express();
-let sock = null, isOnline = false, qrCode = null, reconnectAttempts = 0;
-let users = {};
-const TROPHY_LINK = 'https://kssrcuptrophy.netlify.app/?board=main';
-const POINTS_LINK = 'https://kssrleaguestanding.netlify.app';
 
+// ---------- CONFIG (set these as environment variables on Render) ----------
+const CFG = {
+  port: process.env.PORT || 10000,
+  admins: (process.env.ADMINS || '').split(',').map(s => s.trim()).filter(Boolean), // e.g. 9779812345678,9779800000000
+  dataFile: process.env.DATA_FILE || 'data/db.json',   // put this on a persistent disk!
+  authDir: process.env.AUTH_DIR || 'auth',
+  tz: process.env.TZ_NAME || 'Asia/Kathmandu',
+  trophy: process.env.TROPHY_LINK || 'https://kssrcuptrophy.netlify.app/?board=main',
+  points: process.env.POINTS_LINK || 'https://kssrleaguestanding.netlify.app',
+};
+
+// ---------- DATABASE (JSON file, saved after every change) ----------
+const DEFAULT_DB = { season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
+let db = (() => { try { return { ...DEFAULT_DB, ...JSON.parse(fs.readFileSync(CFG.dataFile, 'utf8')) }; } catch (e) { return { ...DEFAULT_DB }; } })();
+function save() {
+  fs.mkdirSync(path.dirname(CFG.dataFile), { recursive: true });
+  const tmp = CFG.dataFile + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+  fs.renameSync(tmp, CFG.dataFile);
+}
+
+// ---------- HELPERS ----------
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: CFG.tz }).format(new Date());
+const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const fmtDate = iso => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+const numOf = jid => (jid || '').split('@')[0].split(':')[0];
+const activePlayers = () => db.players.filter(p => p.active);
+const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('||');
+const isAdmin = jid => CFG.admins.includes(numOf(jid));
+
+function findTeam(q) {
+  q = (q || '').trim().toLowerCase();
+  if (!q) return null;
+  const list = activePlayers();
+  return list.find(p => p.team.toLowerCase() === q)
+    || (list.filter(p => p.team.toLowerCase().includes(q)).length === 1 ? list.find(p => p.team.toLowerCase().includes(q)) : null);
+}
+
+// Round robin (circle method) - works for any number of teams
+function roundRobin(teams) {
+  const a = [...teams]; if (a.length % 2) a.push(null);
+  const n = a.length, out = [];
+  for (let r = 0; r < n - 1; r++) {
+    for (let i = 0; i < n / 2; i++) {
+      const x = a[i], y = a[n - 1 - i];
+      if (x && y) out.push(r % 2 ? [y, x] : [x, y]);
+    }
+    a.splice(1, 0, a.pop());
+  }
+  return out;
+}
+
+// Adds ONLY missing pairings, so late joiners get their matches without touching played games
+function genFixtures(perDay, startDate) {
+  const have = new Set(db.fixtures.map(f => pairKey(f.a, f.b)));
+  const todo = roundRobin(activePlayers().map(p => p.team)).filter(([a, b]) => !have.has(pairKey(a, b)));
+  if (!todo.length) return 0;
+  const last = db.fixtures.reduce((mx, f) => (f.date > mx ? f.date : mx), '');
+  let day = startDate || (last && last >= today() ? addDays(last, 1) : today());
+  const added = todo.length;
+  while (todo.length) {
+    const used = new Set(); let n = 0;
+    for (let i = 0; i < todo.length && n < perDay;) {
+      const [a, b] = todo[i];
+      if (!used.has(a) && !used.has(b)) {
+        used.add(a); used.add(b); n++;
+        db.fixtures.push({ id: db.nextId++, date: day, a, b, sa: null, sb: null });
+        todo.splice(i, 1);
+      } else i++;
+    }
+    day = addDays(day, 1);
+  }
+  return added;
+}
+
+function standings() {
+  const rows = {};
+  activePlayers().forEach(p => rows[p.team] = { team: p.team, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, pts: 0 });
+  db.fixtures.filter(f => f.sa !== null && rows[f.a] && rows[f.b]).forEach(f => {
+    const A = rows[f.a], B = rows[f.b];
+    A.p++; B.p++; A.gf += f.sa; A.ga += f.sb; B.gf += f.sb; B.ga += f.sa;
+    if (f.sa > f.sb) { A.w++; B.l++; A.pts += 3; }
+    else if (f.sa < f.sb) { B.w++; A.l++; B.pts += 3; }
+    else { A.d++; B.d++; A.pts++; B.pts++; }
+  });
+  db.deductions.forEach(d => { if (rows[d.team]) rows[d.team].pts -= d.pts; });
+  return Object.values(rows).sort((x, y) => y.pts - x.pts || (y.gf - y.ga) - (x.gf - x.ga) || y.gf - x.gf || x.team.localeCompare(y.team));
+}
+
+function tableText() {
+  const rows = standings();
+  if (!rows.length) return 'No teams registered yet.';
+  const head = 'POS TEAM            P  W  D  L  GD PTS';
+  const body = rows.map((r, i) => {
+    const gd = r.gf - r.ga;
+    return `${String(i + 1).padStart(2)}. ${r.team.slice(0, 14).padEnd(14)} ${String(r.p).padStart(2)} ${String(r.w).padStart(2)} ${String(r.d).padStart(2)} ${String(r.l).padStart(2)} ${(gd > 0 ? '+' : '') + gd}`.padEnd(41) + String(r.pts).padStart(3);
+  });
+  return '```' + head + '\n' + body.join('\n') + '```';
+}
+
+function fixturesText(list, title) {
+  if (!list.length) return `${title}\n\nNothing to show yet.`;
+  const days = [...new Set(db.fixtures.map(f => f.date))].sort();
+  const byDate = {};
+  list.forEach(f => (byDate[f.date] = byDate[f.date] || []).push(f));
+  let out = `⚽ *${title}* ⚽\n`;
+  Object.keys(byDate).sort().forEach(d => {
+    out += `\n📅 *Matchday ${days.indexOf(d) + 1}* - ${fmtDate(d)}${d === today() ? ' (TODAY)' : ''}\n`;
+    byDate[d].forEach(f => out += f.sa !== null ? `✅ ${f.a} ${f.sa}-${f.sb} ${f.b}\n` : `▫️ ${f.a} vs ${f.b}\n`);
+  });
+  return out.trim();
+}
+
+// ---------- TEXTS ----------
+const RULES = `🏆 *KSSR CUP - RULES & NOTICE* 🏆\nPlease read carefully\n\n1️⃣ *NO SHOW*\nIf a player does not come to play, 3 POINTS will be deducted. (Inform 24 hrs before)\n\n2️⃣ *EMERGENCY*\nIf you have an emergency, inform us in the group.\n\n3️⃣ *QUIT / BACK OUT*\n• Backing out of one game = 2 POINTS deducted.\n• Backing out more than two times = SUSPENDED next season.\n\n4️⃣ *TEAM & LOGO*\nUse a unique club logo. Do NOT use the Nepal flag. Team name and logo must match.\n\n5️⃣ *GAME DURATION*\n13 MINUTES.\n\n6️⃣ *PLAYER CONDITION*\nPlayer condition should be NORMAL.\n\n7️⃣ *NO SMART ASSIST*\nDon't use Smart Assist in the game.\n\nSTAY ACTIVE • PLAY FAIR • RESPECT THE GAME\n_KSSR CUP_ ⚽`;
+const WARNING = `⚠️ *KSSR CUP - WARNING RULES* ⚠️\n\n• No show without info = 3 POINTS deducted\n• Backing out 1 game = 2 POINTS deducted\n• Backing out more than two times = SUSPENDED next season\n• Wrong logo / Nepal flag = fix within 24 hrs or action will be taken\n\nPlay fair! Don't back out! ⚽`;
+const TROPHY = `🏆 *KSSR CUP - TROPHY INFO* 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${CFG.trophy}`;
+const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
+  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!openreg • !closereg\n!newseason 11\n!backup • !myid` : '');
+
+// ---------- WEB STATUS PAGE ----------
+let sock = null, isOnline = false, qrCode = null, attempts = 0;
+const app = express();
 app.get('/', (req, res) => {
-  if (isOnline) res.send('<h1>BOT IS ONLINE ✅</h1>');
-  else if (qrCode) res.send(`<h1>Scan with 9748710002</h1><img src="${qrCode}"/>`);
+  if (isOnline) res.send('<h1>KSSR BOT IS ONLINE ✅</h1>');
+  else if (qrCode) res.send(`<h1>Scan QR with the bot number</h1><img src="${qrCode}"/>`);
   else res.send('<h1>Starting...</h1>');
 });
-app.listen(process.env.PORT || 10000);
+app.get('/health', (req, res) => res.json({ online: isOnline, players: activePlayers().length }));
+app.listen(CFG.port);
 
+// ---------- COMMANDS ----------
+async function handle(m) {
+  const from = m.key.remoteJid;
+  const sender = m.key.participant || from;
+  const text = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
+  if (!text) return;
+  const reply = t => sock.sendMessage(from, { text: t }, { quoted: m });
+  const admin = isAdmin(sender);
+
+  // Registration step 2: team name
+  const pend = db.pending[sender];
+  if (pend && !text.startsWith('!')) {
+    if (Date.now() - pend.ts > 10 * 60 * 1000) { delete db.pending[sender]; save(); return; }
+    return finishRegister(sender, pend.name, text, reply);
+  }
+  if (!text.startsWith('!')) return;
+
+  const cmd = text.split(/\s+/)[0].toLowerCase();
+  const args = text.slice(cmd.length).trim();
+
+  switch (cmd) {
+    case '!ping': return reply('🏓 Pong! KSSR Bot is online!');
+    case '!help': case '!menu': return reply(helpText(admin));
+    case '!rules': return reply(RULES);
+    case '!warning': return reply(WARNING);
+    case '!trophy': return reply(TROPHY);
+    case '!points': return reply(`📊 Points Table:\n${CFG.points}\n\n🏆 Trophy Board:\n${CFG.trophy}\n\nType !table for the live table here.`);
+    case '!myid': return reply(`Your ID: ${numOf(sender)}\nAdd this to the ADMINS setting to become admin.`);
+    case '!table': return reply(`📊 *KSSR CUP - SEASON ${db.season} TABLE*\n${tableText()}`);
+    case '!players': {
+      const l = activePlayers();
+      return reply(l.length ? `👥 *KSSR CUP PLAYERS (${l.length})*\n\n` + l.map((p, i) => `${i + 1}. ${p.team} - ${p.name}`).join('\n') : 'No players yet. Type !register Name | Team');
+    }
+    case '!fixtures': {
+      const all = args.toLowerCase() === 'all';
+      let list = db.fixtures.filter(f => all || f.sa === null).sort((x, y) => x.date.localeCompare(y.date) || x.id - y.id);
+      if (!all) { const ds = [...new Set(list.map(f => f.date))].slice(0, 3); list = list.filter(f => ds.includes(f.date)); }
+      return reply(fixturesText(list, all ? `FIXTURES - SEASON ${db.season}` : 'UPCOMING FIXTURES'));
+    }
+    case '!today': return reply(fixturesText(db.fixtures.filter(f => f.date === today()), "TODAY'S MATCHES"));
+    case '!results': {
+      const l = db.fixtures.filter(f => f.sa !== null).sort((x, y) => y.date.localeCompare(x.date) || y.id - x.id).slice(0, 10).reverse();
+      return reply(fixturesText(l, 'LATEST RESULTS'));
+    }
+    case '!next': {
+      const me = db.players.find(p => p.id === sender && p.active);
+      if (!me) return reply('You are not registered. Type: !register Name | Team');
+      const l = db.fixtures.filter(f => f.sa === null && (f.a === me.team || f.b === me.team)).sort((x, y) => x.date.localeCompare(y.date)).slice(0, 3);
+      return reply(fixturesText(l, `NEXT MATCHES - ${me.team}`));
+    }
+    case '!myteam': {
+      const me = db.players.find(p => p.id === sender && p.active);
+      return reply(me ? `Your Team: *${me.team}*\nRegistered as: ${me.name}` : 'You are not registered yet.\nType: !register Name | Team');
+    }
+    case '!register': {
+      if (!db.regOpen) return reply('🔒 Registration is closed right now. Ask an admin.');
+      if (db.players.find(p => p.id === sender && p.active)) return reply('You are already registered. Type !myteam');
+      if (!args) return reply('Type like this:\n!register YourName | TeamName\nExample: !register Nirvan | Blue FC\n\nOr just: !register Nirvan (and I will ask your team name)');
+      const [name, team] = args.split('|').map(s => s.trim());
+      if (team) return finishRegister(sender, name, team, reply);
+      db.pending[sender] = { name, ts: Date.now() }; save();
+      return reply(`Hello ${name} 👋\n📩 Now send your *Team Name* (within 10 minutes).\nSend !cancel to stop.`);
+    }
+    case '!cancel': delete db.pending[sender]; save(); return reply('Cancelled.');
+  }
+
+  // ----- Admin only -----
+  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup'];
+  if (!adminCmds.includes(cmd)) return;
+  if (!admin) return reply('⛔ Admin only command.');
+
+  switch (cmd) {
+    case '!openreg': db.regOpen = true; save(); return reply('✅ Registration is OPEN.');
+    case '!closereg': db.regOpen = false; save(); return reply('🔒 Registration is CLOSED.');
+    case '!addplayer': {
+      const [name, team] = args.split('|').map(s => (s || '').trim());
+      if (!name || !team) return reply('Use: !addplayer Name | Team');
+      return finishRegister(null, name, team, reply, true);
+    }
+    case '!removeplayer': {
+      const p = findTeam(args);
+      if (!p) return reply('Team not found. Use the exact team name.');
+      p.active = false;
+      db.fixtures = db.fixtures.filter(f => f.sa !== null || (f.a !== p.team && f.b !== p.team));
+      save();
+      return reply(`🗑️ ${p.team} removed. Their unplayed matches were deleted.`);
+    }
+    case '!genfixtures': {
+      const per = parseInt((args.match(/^\d+$|^\d+(?=\s)/) || [])[0]) || db.perDay;
+      const date = (args.match(/\d{4}-\d{2}-\d{2}/) || [])[0];
+      if (activePlayers().length < 2) return reply('Need at least 2 teams.');
+      db.perDay = per;
+      const n = genFixtures(per, date); save();
+      return reply(n ? `✅ ${n} new match(es) added, ${per} per day.\nType !fixtures all to view.` : 'Nothing to add. Every team already has a match against every other team.');
+    }
+    case '!result': {
+      const mt = args.match(/^(.+?)\s+(\d+)\s*[-:]\s*(\d+)\s+(.+)$/);
+      if (!mt) return reply('Use: !result TeamA 2-1 TeamB');
+      const t1 = findTeam(mt[1]), t2 = findTeam(mt[4]);
+      if (!t1 || !t2) return reply('Team name not found. Check !players.');
+      const f = db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
+      if (!f) return reply('No fixture between these teams. Run !genfixtures first.');
+      const flip = f.a !== t1.team;
+      f.sa = flip ? +mt[3] : +mt[2]; f.sb = flip ? +mt[2] : +mt[3];
+      save();
+      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}\n\n📊 *TABLE*\n${tableText()}`);
+    }
+    case '!move': {
+      const mt = args.match(/^(.+?)\s+vs\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$/i);
+      if (!mt) return reply('Use: !move TeamA vs TeamB 2026-12-20');
+      const t1 = findTeam(mt[1]), t2 = findTeam(mt[2]);
+      const f = t1 && t2 && db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
+      if (!f) return reply('Fixture not found.');
+      f.date = mt[3]; save();
+      return reply(`📅 Moved: ${f.a} vs ${f.b} → ${fmtDate(f.date)}`);
+    }
+    case '!deduct': {
+      const mt = args.match(/^(.+?)\s+(\d+)\s*(.*)$/);
+      const t = mt && findTeam(mt[1]);
+      if (!t) return reply('Use: !deduct Team 3 reason');
+      db.deductions.push({ team: t.team, pts: +mt[2], reason: mt[3] || 'Rule violation', date: today() }); save();
+      return reply(`⚠️ ${mt[2]} point(s) deducted from *${t.team}*.\nReason: ${mt[3] || 'Rule violation'}`);
+    }
+    case '!newseason': {
+      const n = parseInt(args);
+      if (!n) return reply('Use: !newseason 11');
+      db.season = n; db.fixtures = []; db.deductions = []; db.regOpen = true; save();
+      return reply(`🎉 Season ${n} started. Players are kept, fixtures and points reset.\nRun !genfixtures when registration is done.`);
+    }
+    case '!backup':
+      return sock.sendMessage(from, { document: Buffer.from(JSON.stringify(db, null, 2)), mimetype: 'application/json', fileName: `kssr-backup-${today()}.json` });
+  }
+}
+
+function finishRegister(sender, name, team, reply, byAdmin = false) {
+  if (sender) delete db.pending[sender];
+  team = team.trim().slice(0, 25);
+  if (!team) return reply('Team name cannot be empty.');
+  if (activePlayers().some(p => p.team.toLowerCase() === team.toLowerCase())) { save(); return reply('❌ That team name is already taken. Send a different one.'); }
+  db.players.push({ id: sender, name, team, active: true, joined: today() }); save();
+  const late = db.fixtures.length ? '\n\nAn admin will add your matches soon.' : '';
+  return reply(`✅ *REGISTRATION DONE* ✅\n\n👤 ${name}\n🛡️ Team: *${team}*\n👥 Total teams: ${activePlayers().length}${late}\n\n🏆 Trophy Board:\n${CFG.trophy}\n\nStay active! ⚽`);
+}
+
+// ---------- CONNECTION ----------
 async function startBot() {
-  if (sock) { try { sock.end(); } catch(e){} sock = null; }
-  const { state, saveCreds } = await useMultiFileAuthState('auth');
+  if (sock) { try { sock.end(); } catch (e) {} sock = null; }
+  const { state, saveCreds } = await useMultiFileAuthState(CFG.authDir);
   const { version } = await fetchLatestBaileysVersion();
-  sock = makeWASocket({ version, auth: state, printQRInTerminal: false, browser: ['KSSR BOT','Chrome','1.0'], syncFullHistory: false });
+  sock = makeWASocket({ version, auth: state, printQRInTerminal: false, browser: ['KSSR BOT', 'Chrome', '2.0'], syncFullHistory: false });
   sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', async (u) => {
+  sock.ev.on('connection.update', async u => {
     if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
-    if (u.connection === 'open') { isOnline = true; qrCode = null; reconnectAttempts = 0; console.log('BOT ONLINE'); }
+    if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); }
     if (u.connection === 'close') {
-      isOnline = false;
+      isOnline = false; sock = null;
       const code = u.lastDisconnect?.error?.output?.statusCode;
-      sock = null;
-      if (code === DisconnectReason.loggedOut) { try { fs.rmSync('auth', { recursive: true, force: true }); } catch(e){} }
-      setTimeout(() => { if (!isOnline) startBot(); }, 5000);
+      if (code === DisconnectReason.loggedOut) { try { fs.rmSync(CFG.authDir, { recursive: true, force: true }); } catch (e) {} }
+      const wait = Math.min(5000 * 2 ** attempts++, 60000);
+      setTimeout(() => { if (!isOnline) startBot(); }, wait);
     }
   });
-
-  sock.ev.on('messages.upsert', async ({ messages }) => {
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
     const m = messages[0];
-    if (!m.message || m.key.fromMe) return;
-    const from = m.key.remoteJid;
-    const rawText = m.message.conversation || m.message.extendedTextMessage?.text || '';
-    const text = rawText.trim();
-    const lower = text.toLowerCase();
-
-    // Register Step 2 - Team Name
-    if (users[from] && users[from].waitingTeam && !lower.startsWith('!')) {
-      users[from].team = text; users[from].waitingTeam = false;
-      await sock.sendMessage(from, { text: `✅ TEAM NAME SAVED! ✅\n\nHello ${users[from].name} 👋\nYour Team: *${text}*\n\n🏆 Trophy Board:\n${TROPHY_LINK}\n\n📊 Points Table:\n${POINTS_LINK}\n\nStay Active! ⚽` });
-      return;
+    if (!m || !m.message) return;
+    if (m.key.fromMe) {
+      // Only react to commands typed in "Message yourself" (own chat); ignore everything else sent from this account
+      const mine = [sock.user?.id, sock.user?.lid].filter(Boolean).map(numOf);
+      if (!mine.includes(numOf(m.key.remoteJid))) return;
+      const t = m.message.conversation || m.message.extendedTextMessage?.text || '';
+      if (!t.trim().startsWith('!')) return;
     }
-
-    if (text === '!ping') await sock.sendMessage(from, { text: '🏓 Pong! KSSR Bot is Online!' });
-
-    if (text === '!help') await sock.sendMessage(from, { text: `🏆 KSSR CUP BOT 🏆\n\n!help - Show menu\n!rules - Rules & Notice\n!trophy - Trophy Info\n!warning - Warning Rules\n!fixtures - Fixtures\n!points - Points Table\n!register YourName - Register\n!myteam - My Team` });
-
-    if (text === '!rules') await sock.sendMessage(from, { text: `🏆 KSSR CUP - IMPORTANT RULES & NOTICE 🏆\nPlease Read Carefully\n\n1️⃣ NO SHOW\nIf a player does not come to play,\n3 POINTS will be deducted. (Inform 24 hrs before)\n\n2️⃣ EMERGENCY\nIf you have an emergency, please inform us in the group.\n\n3️⃣ QUIT / BACK OUT\n- If a player backs out 1 game, his 2 POINTS will be deducted.\n- If a player backs out 2 or more games, he will be SUSPENDED in next season.\n\n4️⃣ TEAM & LOGO\nAll players should use unique club logo and don't use Nepali flag. The team name and club logo will be similar.\n\n5️⃣ GAME DURATION\nThe game duration should be 13 MINUTES.\n\n6️⃣ PLAYER CONDITION\nPlayer condition should be NORMAL.\n\n7️⃣ DON'T USE SMART ASSIST\nDon't use Smart Assist in the game.\n\nSTAY ACTIVE • PLAY FAIR • RESPECT THE GAME\nKSSR CUP ⚽` });
-
-    if (text === '!trophy') await sock.sendMessage(from, { text: `🏆 KSSR CUP - TROPHY INFO 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${TROPHY_LINK}\n\nType !register to join Next Season!` });
-
-    if (text === '!warning') await sock.sendMessage(from, { text: `⚠️ KSSR CUP - WARNING RULES ⚠️\n\n🚨 QUIT / BACK OUT WARNING:\n\n- 1 Game Back = 2 POINTS DEDUCTED\n- 2 Or More Games Back = SUSPENDED NEXT SEASON\n\n- No Show Without Info = 3 POINTS DEDUCTED\n\nPlay Fair! Don't Back Out! ⚽\nKSSR CUP` });
-
-    if (text === '!points') await sock.sendMessage(from, { text: `🏆 KSSR CUP - POINTS TABLE 🏆\n\n📊 Live Points Table:\n${POINTS_LINK}\n\n🏆 Live Trophy Board:\n${TROPHY_LINK}\n\nType !fixtures for Next Match!` });
-
-    if (text === '!fixtures') {
-      try {
-        const img = fs.readFileSync('fixtures.jpg');
-        await sock.sendMessage(from, { image: img, caption: '📅 *KSSR CUP FIXTURES - SEASON 9*' });
-      } catch(e) {
-        await sock.sendMessage(from, { text: `⚽ KSSR CUP FIXTURES - SEASON 9 ⚽\n6 Teams • 8 Matchdays • 15 Matches\n\nNov 17: Lumbini Lions vs Easy Game ⭐ SEASON OPENER\n\nNov 18:\nLumbini Lions vs Panda FC\nDream Star City vs Easy Game\n\nNov 19:\nBlue FC vs Dil Ka Deewana\nLumbini Lions vs Dream Star City\n\nNov 20:\nEasy Game vs Blue FC\nPanda FC vs Dil Ka Deewana\n\nNov 21:\nLumbini Lions vs Dil Ka Deewana\nDream Star City vs Blue FC\n\nNov 22:\nPanda FC vs Dream Star City\nEasy Game vs Dil Ka Deewana\n\nNov 23:\nLumbini Lions vs Blue FC\nEasy Game vs Panda FC\n\nNov 24:\nDil Ka Deewana vs Dream Star City\nBlue FC vs Panda FC\n\nCheck !points for Table 🏆` });
-      }
-    }
-
-    if (lower.startsWith('!register')) {
-      let regName = text.replace(/!register/i, '').trim();
-      if (!regName) { await sock.sendMessage(from, { text: 'Type like this:\n!register YourName\nExample: !register Nirvan Shah' }); return; }
-      users[from] = { name: regName, team: '', waitingTeam: true };
-      await sock.sendMessage(from, { text: `✅ REGISTRATION DONE! ✅\n\nHello ${regName} 👋\nYou are registered for KSSR CUP NEXT SEASON!\n\n📩 Now send your Team Name\nYour registered name will be used directly for Table / Fixtures.\n\n🏆 Trophy Board:\n${TROPHY_LINK}\n\nStay Active! ⚽` });
-    }
-
-    if (text === '!myteam') {
-      if (users[from] && users[from].team) await sock.sendMessage(from, { text: `Your Team: *${users[from].team}*\nRegistered as: ${users[from].name}` });
-      else await sock.sendMessage(from, { text: 'You are not registered yet.\nType: !register YourName' });
-    }
+    try { await handle(m); } catch (e) { console.error('Handler error:', e); }
   });
 }
+
+process.on('unhandledRejection', e => console.error('Unhandled:', e));
+process.on('uncaughtException', e => console.error('Uncaught:', e));
 startBot();
