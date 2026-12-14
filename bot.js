@@ -143,7 +143,7 @@ async function handle(m) {
   const text = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
   if (!text) return;
   const reply = t => sock.sendMessage(from, { text: t }, { quoted: m });
-  const admin = isAdmin(sender);
+  const admin = m.key.fromMe || isAdmin(sender); // the owner's own account is always admin
 
   // Registration step 2: team name
   const pend = db.pending[sender];
@@ -301,15 +301,15 @@ async function startBot() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     for (const m of messages) {
       if (!m || !m.message) continue;
-      const ts = Number(m.messageTimestamp) || 0;
-      const fresh = Date.now() / 1000 - ts < 120; // ignore old/history messages
+      const raw = m.messageTimestamp;
+      const ts = raw && typeof raw.toNumber === 'function' ? raw.toNumber() : Number(raw) || 0;
+      const fresh = !ts || Date.now() / 1000 - ts < 300; // ignore old/history messages (if no timestamp, accept)
+      console.log('UPSERT', { type, fromMe: m.key.fromMe, jid: m.key.remoteJid });
       const t = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
       if (m.key.fromMe) {
-        // Only react to commands typed in "Message yourself"; ignore everything else sent from this account
-        const mine = [sock.user?.id, sock.user?.lid].filter(Boolean).map(numOf);
-        const inSelfChat = mine.includes(numOf(m.key.remoteJid));
-        console.log('SELF MSG', { type, jid: m.key.remoteJid, mine, inSelfChat, fresh, t: t.slice(0, 30) });
-        if (!inSelfChat || !fresh || !t.startsWith('!')) continue;
+        // You (the owner) can type commands in ANY chat, e.g. the KSSR group. Bot replies never start with "!", so no loops.
+        console.log('OWNER MSG', { type, jid: m.key.remoteJid, fresh, t: t.slice(0, 30) });
+        if (!fresh || !t.startsWith('!')) continue;
       } else if (type !== 'notify') continue;
       try { await handle(m); } catch (e) { console.error('Handler error:', e); }
     }
