@@ -352,7 +352,8 @@ async function handle(m) {
 
 async function finishRegister(sender, name, team, reply, byAdmin = false) {
   if (sender) delete db.pending[sender];
-  team = team.trim().slice(0, 25);
+  name = (name || '').split('\n')[0].trim();
+  team = team.split('\n')[0].trim().slice(0, 25);
   if (!team) return reply('Team name cannot be empty.');
   if (activePlayers().some(p => p.team.toLowerCase() === team.toLowerCase())) { save(); return reply('❌ That team name is already taken. Send a different one.'); }
   db.players.push({ id: sender, name, team, active: true, joined: today() }); save();
@@ -392,6 +393,12 @@ async function startBot() {
         console.log('OWNER MSG', { type, jid: m.key.remoteJid, fresh, t: t.slice(0, 30) });
         if (!fresh || !t.startsWith('!')) continue;
       } else if (type !== 'notify') continue;
+      // Several commands pasted in one message (one per line): run each one separately
+      const lines = t.split('\n').map(x => x.trim()).filter(x => x.startsWith('!'));
+      if (lines.length > 1) {
+        for (const l of lines) { try { await handle({ ...m, message: { conversation: l } }); } catch (e) { console.error('Handler error:', e); } }
+        continue;
+      }
       try { await handle(m); } catch (e) { console.error('Handler error:', e); }
     }
   });
