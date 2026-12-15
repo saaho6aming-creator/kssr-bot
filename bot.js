@@ -88,7 +88,7 @@ async function backupAuth() {
 }
 
 // ---------- DATABASE (JSON file, saved after every change) ----------
-const DEFAULT_DB = { stats: {}, admins: [], season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
+const DEFAULT_DB = { history: {}, stats: {}, admins: [], season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
 let db = (() => { try { return { ...DEFAULT_DB, ...JSON.parse(fs.readFileSync(CFG.dataFile, 'utf8')) }; } catch (e) { return { ...DEFAULT_DB }; } })();
 function save() {
   fs.mkdirSync(path.dirname(CFG.dataFile), { recursive: true });
@@ -130,7 +130,10 @@ const numOf = jid => (jid || '').split('@')[0].split(':')[0];
 const activePlayers = () => db.players.filter(p => p.active);
 const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('||');
 const normNum = x => { const d = String(x || '').replace(/\D/g, ''); return d.length === 10 && d[0] === '9' ? '977' + d : d; }; // 9749265643 -> 9779749265643
-const isAdmin = jid => { const n = numOf(jid); return CFG.admins.includes(n) || (db.admins || []).includes(n); };
+// WhatsApp can show the same person as a phone number OR a long "LID" number, so collect every ID the message carries
+const idsOf = m => [m.key.participant, m.key.participantAlt, m.key.remoteJid, m.key.remoteJidAlt]
+  .filter(j => j && !String(j).endsWith('@g.us')).map(numOf).filter((v, i, a) => v && a.indexOf(v) === i);
+const isAdminIds = ids => ids.some(n => CFG.admins.includes(n) || (db.admins || []).includes(n));
 
 function findTeam(q) {
   q = (q || '').trim().toLowerCase();
@@ -156,7 +159,7 @@ function roundRobin(teams) {
 
 // Adds ONLY missing pairings, so late joiners get their matches without touching played games
 function genFixtures(perDay, startDate) {
-  const have = new Set(db.fixtures.map(f => pairKey(f.a, f.b)));
+  const have = new Set(db.fixtures.filter(f => !f.label).map(f => pairKey(f.a, f.b)));
   const todo = roundRobin(activePlayers().map(p => p.team)).filter(([a, b]) => !have.has(pairKey(a, b)));
   if (!todo.length) return 0;
   const last = db.fixtures.reduce((mx, f) => (f.date > mx ? f.date : mx), '');
@@ -184,7 +187,7 @@ function standings() {
     const w = b.w || 0, d = b.d || 0, l = b.l || 0;
     rows[p.team] = { team: p.team, p: w + d + l, w, d, l, gf: b.gf || 0, ga: b.ga || 0, pts: w * 3 + d };
   });
-  db.fixtures.filter(f => f.sa !== null && rows[f.a] && rows[f.b]).forEach(f => {
+  db.fixtures.filter(f => f.sa !== null && !f.label && rows[f.a] && rows[f.b]).forEach(f => {
     const A = rows[f.a], B = rows[f.b];
     A.p++; B.p++; A.gf += f.sa; A.ga += f.sb; B.gf += f.sb; B.ga += f.sa;
     if (f.sa > f.sb) { A.w++; B.l++; A.pts += 3; }
@@ -288,6 +291,26 @@ function startWatcher() {
   }, 30000);
 }
 
+// Finds one match by number (#12) or by "TeamA vs TeamB". want = 'unplayed' (default) or 'played'
+function findFixtureSpec(spec, want = 'unplayed') {
+  spec = (spec || '').trim();
+  const idm = spec.match(/^#?(\d+)$/);
+  if (idm) return db.fixtures.find(f => f.id === +idm[1]) || null;
+  const mt = spec.match(/^(.+?)\s+vs\s+(.+)$/i);
+  const t1 = mt && findTeam(mt[1]), t2 = mt && findTeam(mt[2]);
+  if (!t1 || !t2) return null;
+  const list = db.fixtures.filter(f => pairKey(f.a, f.b) === pairKey(t1.team, t2.team)).sort((x, y) => x.date.localeCompare(y.date) || x.id - y.id);
+  const played = list.filter(f => f.sa !== null), open = list.filter(f => f.sa === null);
+  return want === 'played' ? (played[played.length - 1] || null) : (open[0] || played[played.length - 1] || null);
+}
+const dateWord = d => { d = (d || 'today').toLowerCase(); return d === 'today' ? today() : d === 'tomorrow' ? addDays(today(), 1) : d; };
+
+// Past seasons: champion, runner-up (finalist), third place
+const pastSeasons = () => Object.keys(db.history || {}).map(Number).sort((a, b) => b - a);
+const podiumLines = k => { const h = db.history[k]; return `*Season ${k}*\n🥇 Champion: ${h.first}\n🥈 Runner-up: ${h.second || '-'}\n🥉 Third place: ${h.third || '-'}`; };
+const hallOfFame = () => pastSeasons().length ? '🏆 *KSSR CUP HALL OF FAME* 🏆\n\n' + pastSeasons().map(podiumLines).join('\n\n') : '🏆 No past winners saved yet.';
+const lastChampLine = () => { const k = pastSeasons()[0]; return k ? `\n\n👑 Last champion (Season ${k}): *${db.history[k].first}*` : ''; };
+
 function fixturesText(list, title) {
   if (!list.length) return `${title}\n\nNothing to show yet.`;
   const days = [...new Set(db.fixtures.map(f => f.date))].sort();
@@ -296,7 +319,10 @@ function fixturesText(list, title) {
   let out = `⚽ *${title}* ⚽\n`;
   Object.keys(byDate).sort().forEach(d => {
     out += `\n📅 *Matchday ${days.indexOf(d) + 1}* - ${fmtDate(d)}${d === today() ? ' (TODAY)' : ''}\n`;
-    byDate[d].forEach(f => out += f.sa !== null ? `✅ ${f.a} ${f.sa}-${f.sb} ${f.b}\n` : `▫️ ${f.a} vs ${f.b}\n`);
+    byDate[d].forEach(f => {
+      const tag = f.label ? `🏆 *${f.label}*: ` : '';
+      out += (f.sa !== null ? `✅ ${tag}${f.a} ${f.sa}-${f.sb} ${f.b}${f.win ? ' (winner: ' + f.win + ')' : ''}` : `▫️ ${tag}${f.a} vs ${f.b}`) + ` _#${f.id}_\n`;
+    });
   });
   return out.trim();
 }
@@ -305,8 +331,8 @@ function fixturesText(list, title) {
 const RULES = `🏆 *KSSR CUP - RULES & NOTICE* 🏆\nPlease read carefully\n\n1️⃣ *NO SHOW*\nIf a player does not come to play, 3 POINTS will be deducted. (Inform 24 hrs before)\n\n2️⃣ *EMERGENCY*\nIf you have an emergency, inform us in the group.\n\n3️⃣ *QUIT / BACK OUT*\n• Backing out of one game = 2 POINTS deducted.\n• Backing out more than two times = SUSPENDED next season.\n\n4️⃣ *TEAM & LOGO*\nUse a unique club logo. Do NOT use the Nepal flag. Team name and logo must match.\n\n5️⃣ *GAME DURATION*\n13 MINUTES.\n\n6️⃣ *PLAYER CONDITION*\nPlayer condition should be NORMAL.\n\n7️⃣ *NO SMART ASSIST*\nDon't use Smart Assist in the game.\n\nSTAY ACTIVE • PLAY FAIR • RESPECT THE GAME\n_KSSR CUP_ ⚽`;
 const WARNING = `⚠️ *KSSR CUP - WARNING RULES* ⚠️\n\n• No show without info = 3 POINTS deducted\n• Backing out 1 game = 2 POINTS deducted\n• Backing out more than two times = SUSPENDED next season\n• Wrong logo / Nepal flag = fix within 24 hrs or action will be taken\n\nPlay fair! Don't back out! ⚽`;
 const TROPHY = `🏆 *KSSR CUP - TROPHY INFO* 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${CFG.trophy}`;
-const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!stats [Team] - GF, GA, GD, points\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
-  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!undeduct Team\n!clearresult A vs B\n!rename Old | New\n!setstats Team W D L GF GA\n!resetpoints • !resetfixtures\n!addadmin 97xxxxxxxx • !removeadmin • !admins\n!announce message\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11 [clear]\n!backup • !myid` : '');
+const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!stats [Team] - GF, GA, GD, points\n!winners - past champions\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
+  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!setpodium 9 Winner | 2nd | 3rd\n!delpodium 9\n!addmatch A vs B [date] [| Qualifier 1]\n!delmatch #id\n!result A 2-1 B (or #id)\n!move #id date\n!deduct Team 3 reason\n!undeduct Team\n!clearresult A vs B\n!rename Old | New\n!setstats Team W D L GF GA\n!resetpoints • !resetfixtures\n!addadmin 97xxxxxxxx • !removeadmin • !admins\n!announce message\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11 [clear]\n!backup • !myid` : '');
 
 // ---------- WEB STATUS PAGE ----------
 let sock = null, isOnline = false, qrCode = null, attempts = 0;
@@ -326,7 +352,8 @@ async function handle(m) {
   const text = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
   if (!text) return;
   const reply = t => sock.sendMessage(from, { text: t }, { quoted: m });
-  const admin = m.key.fromMe || isAdmin(sender); // the owner's own account is always admin
+  const myIds = idsOf(m);
+  const admin = m.key.fromMe || isAdminIds(myIds); // the owner's own account is always admin
 
   // Registration step 2: team name
   const pend = db.pending[sender];
@@ -344,9 +371,11 @@ async function handle(m) {
     case '!help': case '!menu': return reply(helpText(admin));
     case '!rules': return reply(RULES);
     case '!warning': return reply(WARNING);
-    case '!trophy': return reply(TROPHY);
+    case '!trophy': return reply(TROPHY + lastChampLine());
+    case '!winners': case '!halloffame': return reply(hallOfFame());
+    case '!lastseason': { const k = pastSeasons()[0]; return reply(k ? '🏆 *LAST SEASON*\n\n' + podiumLines(k) : '🏆 No past winners saved yet.'); }
     case '!points': return reply(`📊 Points Table:\n${CFG.points}\n\n🏆 Trophy Board:\n${CFG.trophy}\n\nType !table for the live table here.`);
-    case '!myid': return reply(`Your ID: ${numOf(sender)}\nAdd this to the ADMINS setting to become admin.`);
+    case '!myid': return reply(`Your ID: ${myIds.join(', ')}\n\nAn admin can make you admin by sending:\n!addadmin ${myIds.join(' ')}`);
     case '!table': {
       try { return reply(`📊 *KSSR LEAGUE STANDINGS*\n${fmtTable(await fetchSite())}\n🔗 ${CFG.points}`); }
       catch (e) { console.error('fetchSite:', e.message); return reply(`📊 Could not read the website table right now, try again later.\n🔗 ${CFG.points}`); }
@@ -390,25 +419,25 @@ async function handle(m) {
       const t = findTeam(args) || (mine && findTeam(mine.team));
       if (!t) return reply('Use: !stats TeamName');
       const rows = standings(), i = rows.findIndex(r => r.team === t.team), r = rows[i], gd = r.gf - r.ga;
-      const left = db.fixtures.filter(f => f.sa === null && (f.a === t.team || f.b === t.team)).length;
+      const left = db.fixtures.filter(f => f.sa === null && !f.label && (f.a === t.team || f.b === t.team)).length;
       return reply(`📈 *${t.team}*\nPosition: ${i + 1} of ${rows.length}\nPlayed ${r.p} | W ${r.w} D ${r.d} L ${r.l}\nGoals For ${r.gf} | Against ${r.ga} | Diff ${gd > 0 ? '+' : ''}${gd}\nPoints ${r.pts}\nMatches left: ${left}`);
     }
     case '!cancel': delete db.pending[sender]; save(); return reply('Cancelled.');
   }
 
   // ----- Admin only -----
-  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable', '!addadmin', '!removeadmin', '!admins', '!clearresult', '!undeduct', '!resetpoints', '!resetfixtures', '!rename', '!announce', '!setstats'];
+  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable', '!addadmin', '!removeadmin', '!admins', '!clearresult', '!undeduct', '!resetpoints', '!resetfixtures', '!rename', '!announce', '!setstats', '!addmatch', '!delmatch', '!setpodium', '!delpodium'];
   if (!adminCmds.includes(cmd)) return;
-  if (!admin) return reply('⛔ Admin only command.');
+  if (!admin) return reply(`⛔ Admin only command.\nYour ID: ${myIds.join(', ')}\nAn admin can add you with: !addadmin ${myIds.join(' ')}`);
 
   switch (cmd) {
     case '!addadmin': {
-      const n = normNum(args);
-      if (n.length < 8) return reply('Use: !addadmin 9749265643');
+      const list = args.split(/[\s,]+/).map(normNum).filter(n => n.length >= 8);
+      if (!list.length) return reply('Use: !addadmin 9749265643\n(or the ID shown by !myid)');
       db.admins = db.admins || [];
-      if (!db.admins.includes(n)) db.admins.push(n);
+      list.forEach(n => { if (!db.admins.includes(n)) db.admins.push(n); });
       save();
-      return reply(`✅ ${n} is now an admin.\nIf their commands are ignored, ask them to send !myid and use that number instead.`);
+      return reply(`✅ Admin added: ${list.join(', ')}`);
     }
     case '!removeadmin': {
       const n = normNum(args);
@@ -417,12 +446,10 @@ async function handle(m) {
     }
     case '!admins': return reply('👑 *ADMINS*\nOwner (bot account)\n' + [...CFG.admins, ...(db.admins || [])].join('\n'));
     case '!clearresult': {
-      const mt = args.match(/^(.+?)\s+vs\s+(.+)$/i);
-      const t1 = mt && findTeam(mt[1]), t2 = mt && findTeam(mt[2]);
-      const f = t1 && t2 && db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
-      if (!f) return reply('Use: !clearresult TeamA vs TeamB');
-      f.sa = f.sb = null; save();
-      return reply(`↩️ Result cleared: ${f.a} vs ${f.b} is unplayed again.${await syncNote()}`);
+      const f = findFixtureSpec(args, 'played');
+      if (!f || f.sa === null) return reply('Use: !clearresult #12  or  !clearresult TeamA vs TeamB');
+      f.sa = f.sb = null; delete f.win; save();
+      return reply(`↩️ Result cleared: #${f.id} ${f.a} vs ${f.b} is unplayed again.${f.label ? '' : await syncNote()}`);
     }
     case '!undeduct': {
       const t = findTeam(args);
@@ -465,6 +492,21 @@ async function handle(m) {
       const r = standings().find(x => x.team === t.team);
       return reply(`✅ ${t.team}: P${r.p} W${r.w} D${r.d} L${r.l} GF${r.gf} GA${r.ga} GD${r.gf - r.ga >= 0 ? '+' : ''}${r.gf - r.ga} PTS${r.pts}${await syncNote()}`);
     }
+    case '!setpodium': {
+      const mt = args.match(/^(\d+)\s+(.+)$/);
+      const [first, second, third] = mt ? mt[2].split('|').map(x => x.trim()) : [];
+      if (!first) return reply('Use: !setpodium Season Champion | Runner-up | Third\nExample: !setpodium 9 Lumbini Lions | Easy Game | Dream Star City');
+      db.history = db.history || {};
+      db.history[+mt[1]] = { first: first.slice(0, 30), second: (second || '').slice(0, 30), third: (third || '').slice(0, 30) };
+      save();
+      return reply(`✅ Saved\n\n${podiumLines(+mt[1])}`);
+    }
+    case '!delpodium': {
+      const k = parseInt(args);
+      if (!k || !(db.history || {})[k]) return reply('Use: !delpodium 9');
+      delete db.history[k]; save();
+      return reply(`🗑️ Season ${k} winners deleted.`);
+    }
     case '!synctable': return reply('🔄 Done.' + await syncNote());
     case '!setgroup':
       if (!from.endsWith('@g.us')) return reply('Type !setgroup inside the KSSR group.');
@@ -486,6 +528,7 @@ async function handle(m) {
       return reply(`🗑️ ${p.team} removed. Their unplayed matches were deleted.${await syncNote()}`);
     }
     case '!genfixtures': {
+      if (/\bvs\b/i.test(args)) return reply('⚠️ !genfixtures makes the WHOLE season automatically.\nFor ONE match use:\n!addmatch TeamA vs TeamB 2026-12-16\nPlayoff: !addmatch TeamA vs TeamB today | Qualifier 1');
       const per = parseInt((args.match(/^\d+$|^\d+(?=\s)/) || [])[0]) || db.perDay;
       const date = (args.match(/\d{4}-\d{2}-\d{2}/) || [])[0];
       if (activePlayers().length < 2) return reply('Need at least 2 teams.');
@@ -493,28 +536,59 @@ async function handle(m) {
       const n = genFixtures(per, date); save();
       return reply(n ? `✅ ${n} new match(es) added, ${per} per day.\nType !fixtures all to view.` : 'Nothing to add. Every team already has a match against every other team.');
     }
+    case '!addmatch': {
+      const [left, label] = args.split('|').map(x => (x || '').trim());
+      const mt = left.match(/^(.+?)\s+vs\s+(.+?)(?:\s+(\d{4}-\d{2}-\d{2}|today|tomorrow))?$/i);
+      const t1 = mt && findTeam(mt[1]), t2 = mt && findTeam(mt[2]);
+      if (!t1 || !t2 || t1.team === t2.team) return reply('Use: !addmatch TeamA vs TeamB [date] [| Label]\nExamples:\n!addmatch DANG vs EASY GAME 2026-12-16\n!addmatch DANG vs EASY GAME today | Qualifier 1\nCheck names with !players.');
+      const f = { id: db.nextId++, date: dateWord(mt[3]), a: t1.team, b: t2.team, sa: null, sb: null };
+      if (label) f.label = label.slice(0, 30);
+      db.fixtures.push(f); save();
+      return reply(`✅ Match #${f.id} added${f.label ? ' (' + f.label + ')' : ''}\n${f.a} vs ${f.b}\n📅 ${fmtDate(f.date)}${f.label ? '\nPlayoff matches do not count in the league table.' : ''}`);
+    }
+    case '!delmatch': {
+      const f = findFixtureSpec(args);
+      if (!f) return reply('Use: !delmatch #12  or  !delmatch TeamA vs TeamB');
+      db.fixtures = db.fixtures.filter(x => x !== f); save();
+      return reply(`🗑️ Match #${f.id} deleted: ${f.a} vs ${f.b}${f.label ? '' : await syncNote()}`);
+    }
     case '!result': {
-      const mt = args.match(/^(.+?)\s+(\d+)\s*[-:]\s*(\d+)\s+(.+)$/);
-      if (!mt) return reply('Use: !result TeamA 2-1 TeamB');
-      const t1 = findTeam(mt[1]), t2 = findTeam(mt[4]);
-      if (!t1 || !t2) return reply('Team name not found. Check !players.');
-      const f = db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
-      if (!f) return reply('No fixture between these teams. Run !genfixtures first.');
-      const flip = f.a !== t1.team;
-      f.sa = flip ? +mt[3] : +mt[2]; f.sb = flip ? +mt[2] : +mt[3];
+      let f, sa, sb, winTxt, flip = false;
+      const byId = args.match(/^#(\d+)\s+(\d+)\s*[-:]\s*(\d+)(?:\s+(?:win|pen)\s+(.+))?$/i);
+      if (byId) { f = db.fixtures.find(x => x.id === +byId[1]); sa = +byId[2]; sb = +byId[3]; winTxt = byId[4]; }
+      else {
+        const mt = args.match(/^(.+?)\s+(\d+)\s*[-:]\s*(\d+)\s+(.+?)(?:\s+(?:win|pen)\s+(.+))?$/i);
+        if (!mt) return reply('Use: !result TeamA 2-1 TeamB\nor by number: !result #12 2-1\nPlayoff draw: !result A 1-1 B win A');
+        const t1 = findTeam(mt[1]), t2 = findTeam(mt[4]);
+        if (!t1 || !t2) return reply('Team name not found. Check !players.');
+        f = findFixtureSpec(`${t1.team} vs ${t2.team}`);
+        flip = !!f && f.a !== t1.team;
+        sa = +mt[2]; sb = +mt[3]; winTxt = mt[5];
+        if (flip) [sa, sb] = [sb, sa];
+      }
+      if (!f) return reply('No match found. Add it first:\n!addmatch TeamA vs TeamB 2026-12-16');
+      let win = null;
+      if (f.label) {
+        if (sa !== sb) win = sa > sb ? f.a : f.b;
+        else {
+          const w = findTeam(winTxt);
+          if (!w || ![f.a, f.b].includes(w.team)) return reply(`Playoff match drawn. Say who won:\n!result #${f.id} ${sa}-${sb} win ${f.a}`);
+          win = w.team;
+        }
+      }
+      f.sa = sa; f.sb = sb; if (win) f.win = win; else delete f.win;
       save();
+      if (f.label) return reply(`✅ ${f.label} result saved (#${f.id})\n${f.a} ${f.sa}-${f.sb} ${f.b}\n🏆 Winner: *${win}*`);
       const rows = standings();
       const line = n => { const r = rows.find(x => x.team === n); return r ? `\n${r.team}: P${r.p} GF${r.gf} GA${r.ga} GD${r.gf - r.ga >= 0 ? '+' : ''}${r.gf - r.ga} PTS${r.pts}` : ''; };
-      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}\n${line(f.a)}${line(f.b)}${await syncNote()}`);
+      return reply(`✅ Result saved (#${f.id})\n${f.a} ${f.sa}-${f.sb} ${f.b}\n${line(f.a)}${line(f.b)}${await syncNote()}`);
     }
     case '!move': {
-      const mt = args.match(/^(.+?)\s+vs\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$/i);
-      if (!mt) return reply('Use: !move TeamA vs TeamB 2026-12-20');
-      const t1 = findTeam(mt[1]), t2 = findTeam(mt[2]);
-      const f = t1 && t2 && db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
-      if (!f) return reply('Fixture not found.');
-      f.date = mt[3]; save();
-      return reply(`📅 Moved: ${f.a} vs ${f.b} → ${fmtDate(f.date)}`);
+      const mt = args.match(/^(.+?)\s+(\d{4}-\d{2}-\d{2}|today|tomorrow)$/i);
+      const f = mt && findFixtureSpec(mt[1]);
+      if (!f) return reply('Use: !move #12 2026-12-20\nor: !move TeamA vs TeamB tomorrow');
+      f.date = dateWord(mt[2]); save();
+      return reply(`📅 Moved #${f.id}: ${f.a} vs ${f.b} → ${fmtDate(f.date)}`);
     }
     case '!deduct': {
       const mt = args.match(/^(.+?)\s+(\d+)\s*(.*)$/);
@@ -535,7 +609,7 @@ async function handle(m) {
         return reply(`🎉 Season ${n} started. ALL teams, fixtures and points are cleared. Registration is OPEN.\nPlayers type: !register Name | Team${note}`);
       }
       save();
-      return reply(`🎉 Season ${n} started. Teams are kept, fixtures and points reset.\nRun !genfixtures when registration is done.${await syncNote()}`);
+      return reply(`🎉 Season ${n} started. Teams are kept, fixtures and points reset.\nRun !genfixtures when registration is done.\n\nSave last season's winners: !setpodium ${n - 1} Champion | Runner-up | Third${await syncNote()}`);
     }
     case '!backup':
       return sock.sendMessage(from, { document: Buffer.from(JSON.stringify(db, null, 2)), mimetype: 'application/json', fileName: `kssr-backup-${today()}.json` });
