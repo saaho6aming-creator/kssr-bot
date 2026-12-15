@@ -82,7 +82,7 @@ async function backupAuth() {
 }
 
 // ---------- DATABASE (JSON file, saved after every change) ----------
-const DEFAULT_DB = { admins: [], season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
+const DEFAULT_DB = { stats: {}, admins: [], season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
 let db = (() => { try { return { ...DEFAULT_DB, ...JSON.parse(fs.readFileSync(CFG.dataFile, 'utf8')) }; } catch (e) { return { ...DEFAULT_DB }; } })();
 function save() {
   fs.mkdirSync(path.dirname(CFG.dataFile), { recursive: true });
@@ -173,7 +173,11 @@ function genFixtures(perDay, startDate) {
 
 function standings() {
   const rows = {};
-  activePlayers().forEach(p => rows[p.team] = { team: p.team, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, pts: 0 });
+  activePlayers().forEach(p => {
+    const b = (db.stats || {})[p.team] || {}; // numbers typed in with !setstats (for matches played outside the bot)
+    const w = b.w || 0, d = b.d || 0, l = b.l || 0;
+    rows[p.team] = { team: p.team, p: w + d + l, w, d, l, gf: b.gf || 0, ga: b.ga || 0, pts: w * 3 + d };
+  });
   db.fixtures.filter(f => f.sa !== null && rows[f.a] && rows[f.b]).forEach(f => {
     const A = rows[f.a], B = rows[f.b];
     A.p++; B.p++; A.gf += f.sa; A.ga += f.sb; B.gf += f.sb; B.ga += f.sa;
@@ -296,7 +300,7 @@ const RULES = `🏆 *KSSR CUP - RULES & NOTICE* 🏆\nPlease read carefully\n\n1
 const WARNING = `⚠️ *KSSR CUP - WARNING RULES* ⚠️\n\n• No show without info = 3 POINTS deducted\n• Backing out 1 game = 2 POINTS deducted\n• Backing out more than two times = SUSPENDED next season\n• Wrong logo / Nepal flag = fix within 24 hrs or action will be taken\n\nPlay fair! Don't back out! ⚽`;
 const TROPHY = `🏆 *KSSR CUP - TROPHY INFO* 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${CFG.trophy}`;
 const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!stats [Team] - GF, GA, GD, points\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
-  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!undeduct Team\n!clearresult A vs B\n!rename Old | New\n!resetpoints • !resetfixtures\n!addadmin 97xxxxxxxx • !removeadmin • !admins\n!announce message\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11 [clear]\n!backup • !myid` : '');
+  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!undeduct Team\n!clearresult A vs B\n!rename Old | New\n!setstats Team W D L GF GA\n!resetpoints • !resetfixtures\n!addadmin 97xxxxxxxx • !removeadmin • !admins\n!announce message\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11 [clear]\n!backup • !myid` : '');
 
 // ---------- WEB STATUS PAGE ----------
 let sock = null, isOnline = false, qrCode = null, attempts = 0;
@@ -387,7 +391,7 @@ async function handle(m) {
   }
 
   // ----- Admin only -----
-  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable', '!addadmin', '!removeadmin', '!admins', '!clearresult', '!undeduct', '!resetpoints', '!resetfixtures', '!rename', '!announce'];
+  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable', '!addadmin', '!removeadmin', '!admins', '!clearresult', '!undeduct', '!resetpoints', '!resetfixtures', '!rename', '!announce', '!setstats'];
   if (!adminCmds.includes(cmd)) return;
   if (!admin) return reply('⛔ Admin only command.');
 
@@ -422,7 +426,7 @@ async function handle(m) {
       return reply(`↩️ Removed ${d.pts} point deduction from *${t.team}*.${await syncNote()}`);
     }
     case '!resetpoints':
-      db.fixtures.forEach(f => { f.sa = f.sb = null; }); db.deductions = []; save();
+      db.fixtures.forEach(f => { f.sa = f.sb = null; }); db.deductions = []; db.stats = {}; save();
       return reply(`🔄 All results and deductions cleared. Teams and the match schedule are kept.${await syncNote()}`);
     case '!resetfixtures':
       db.fixtures = []; save();
@@ -435,6 +439,7 @@ async function handle(m) {
       const old = t.team; t.team = newN.slice(0, 25);
       db.fixtures.forEach(f => { if (f.a === old) f.a = t.team; if (f.b === old) f.b = t.team; });
       db.deductions.forEach(d => { if (d.team === old) d.team = t.team; });
+      if (db.stats && db.stats[old]) { db.stats[t.team] = db.stats[old]; delete db.stats[old]; }
       save();
       return reply(`✏️ ${old} is now *${t.team}*.${await syncNote()}`);
     }
@@ -443,6 +448,16 @@ async function handle(m) {
       if (!announceGroup()) return reply('Run !setgroup inside the KSSR group first.');
       await sock.sendMessage(announceGroup(), { text: `📢 *KSSR CUP NOTICE*\n\n${args}` });
       return reply('✅ Sent to the group.');
+    }
+    case '!setstats': {
+      const mt = args.match(/^(.+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$/);
+      const t = mt && findTeam(mt[1]);
+      if (!t) return reply('Use: !setstats Team W D L GF GA\nExample: !setstats DANG 3 1 1 25 16');
+      db.stats = db.stats || {};
+      db.stats[t.team] = { w: +mt[2], d: +mt[3], l: +mt[4], gf: +mt[5], ga: +mt[6] };
+      save();
+      const r = standings().find(x => x.team === t.team);
+      return reply(`✅ ${t.team}: P${r.p} W${r.w} D${r.d} L${r.l} GF${r.gf} GA${r.ga} GD${r.gf - r.ga >= 0 ? '+' : ''}${r.gf - r.ga} PTS${r.pts}${await syncNote()}`);
     }
     case '!synctable': return reply('🔄 Done.' + await syncNote());
     case '!setgroup':
@@ -506,7 +521,7 @@ async function handle(m) {
       const n = parseInt(args);
       const clear = /\bclear\b/i.test(args);
       if (!n) return reply('Use:\n!newseason 11 - keep the teams, reset matches and points\n!newseason 11 clear - delete EVERYTHING including teams (send !backup first)');
-      db.season = n; db.fixtures = []; db.deductions = []; db.regOpen = true; db.nextId = 1;
+      db.season = n; db.fixtures = []; db.deductions = []; db.stats = {}; db.regOpen = true; db.nextId = 1;
       if (clear) {
         db.players = []; db.pending = {}; save();
         let note = '\n\n📊 Website table cleared.';
