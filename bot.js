@@ -4,6 +4,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const qrcode = require('qrcode');
+const crypto = require('crypto');
 
 // ---------- CONFIG (set these as environment variables on Render) ----------
 const CFG = {
@@ -16,17 +17,103 @@ const CFG = {
   points: process.env.POINTS_LINK || 'https://kssrleaguestanding.netlify.app',
   firebaseUrl: process.env.FIREBASE_URL || 'https://kssrpointstable-default-rtdb.asia-southeast1.firebasedatabase.app/standings.json',
   groupJid: process.env.GROUP_JID || '',
+  authKey: process.env.AUTH_KEY || '', // secret password used to encrypt the cloud backup (keep it, never change it)
   firebaseSecret: process.env.FIREBASE_SECRET || '', // optional: lets the bot write even if you lock Firebase rules
 };
 
+CFG.fbBase = process.env.FIREBASE_BASE || CFG.firebaseUrl.replace(/\/standings\.json$/, '');
+
+// ---------- CLOUD BACKUP (encrypted copy of WhatsApp login + league data in Firebase) ----------
+// So a Render restart / redeploy / sleep never logs the bot out or erases players. Needs the AUTH_KEY setting.
+const K = CFG.authKey ? crypto.scryptSync(CFG.authKey, 'kssr-bot-v1', 32) : null;
+const enc = str => {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', K, iv);
+  const ct = Buffer.concat([c.update(str, 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
+};
+const dec = b64 => {
+  const b = Buffer.from(b64, 'base64'), d = crypto.createDecipheriv('aes-256-gcm', K, b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
+};
+const encKey = n => encodeURIComponent(n).replace(/\./g, '%2E'); // Firebase keys cannot contain "."
+function fbReq(method, p, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(`${CFG.fbBase}/${p}.json` + (CFG.firebaseSecret ? '?auth=' + encodeURIComponent(CFG.firebaseSecret) : ''));
+    const data = body === undefined ? null : JSON.stringify(body);
+    const req = require('https').request(u, { method, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {} }, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error('Firebase ' + res.statusCode + ' ' + d.slice(0, 80)));
+        try { resolve(d ? JSON.parse(d) : null); } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('timeout')));
+    if (data) req.write(data);
+    req.end();
+  });
+}
+async function restoreAuth() {
+  if (!K || fs.existsSync(path.join(CFG.authDir, 'creds.json'))) return;
+  try {
+    const o = await fbReq('GET', 'botstate/auth');
+    if (o && typeof o === 'object') {
+      fs.mkdirSync(CFG.authDir, { recursive: true });
+      for (const [k, v] of Object.entries(o)) fs.writeFileSync(path.join(CFG.authDir, decodeURIComponent(k)), dec(v));
+      console.log('WhatsApp login restored from cloud backup');
+    }
+  } catch (e) { console.error('restoreAuth:', e.message); }
+}
+let lastAuthHash = '';
+async function backupAuth() {
+  if (!K || !fs.existsSync(path.join(CFG.authDir, 'creds.json'))) return;
+  try {
+    const files = fs.readdirSync(CFG.authDir).sort();
+    const plain = files.map(f => [f, fs.readFileSync(path.join(CFG.authDir, f), 'utf8')]);
+    const h = crypto.createHash('sha256').update(JSON.stringify(plain)).digest('hex');
+    if (h === lastAuthHash) return;
+    const o = {};
+    plain.forEach(([f, c]) => o[encKey(f)] = enc(c));
+    await fbReq('PUT', 'botstate/auth', o);
+    lastAuthHash = h;
+  } catch (e) { console.error('backupAuth:', e.message); }
+}
+
 // ---------- DATABASE (JSON file, saved after every change) ----------
-const DEFAULT_DB = { season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
+const DEFAULT_DB = { admins: [], season: 10, regOpen: true, perDay: 2, players: [], fixtures: [], deductions: [], pending: {}, nextId: 1 };
 let db = (() => { try { return { ...DEFAULT_DB, ...JSON.parse(fs.readFileSync(CFG.dataFile, 'utf8')) }; } catch (e) { return { ...DEFAULT_DB }; } })();
 function save() {
   fs.mkdirSync(path.dirname(CFG.dataFile), { recursive: true });
   const tmp = CFG.dataFile + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
   fs.renameSync(tmp, CFG.dataFile);
+  pushDb();
+}
+let dbTimer = null;
+function pushDb() {
+  if (!K) return;
+  clearTimeout(dbTimer);
+  dbTimer = setTimeout(async () => {
+    try { await fbReq('PUT', 'botstate/db', enc(JSON.stringify(db))); } catch (e) { console.error('pushDb:', e.message); }
+  }, 2000);
+}
+async function restoreState() {
+  if (!K) { console.log('AUTH_KEY not set: cloud backup is OFF'); return; }
+  await restoreAuth();
+  if (!fs.existsSync(CFG.dataFile)) {
+    try {
+      const v = await fbReq('GET', 'botstate/db');
+      if (typeof v === 'string') {
+        db = { ...DEFAULT_DB, ...JSON.parse(dec(v)) };
+        fs.mkdirSync(path.dirname(CFG.dataFile), { recursive: true });
+        fs.writeFileSync(CFG.dataFile, JSON.stringify(db, null, 2));
+        console.log('League data restored from cloud backup');
+      }
+    } catch (e) { console.error('restoreDb:', e.message); }
+  }
+  setInterval(backupAuth, 60000);
 }
 
 // ---------- HELPERS ----------
@@ -36,7 +123,8 @@ const fmtDate = iso => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-GB', 
 const numOf = jid => (jid || '').split('@')[0].split(':')[0];
 const activePlayers = () => db.players.filter(p => p.active);
 const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('||');
-const isAdmin = jid => CFG.admins.includes(numOf(jid));
+const normNum = x => { const d = String(x || '').replace(/\D/g, ''); return d.length === 10 && d[0] === '9' ? '977' + d : d; }; // 9749265643 -> 9779749265643
+const isAdmin = jid => { const n = numOf(jid); return CFG.admins.includes(n) || (db.admins || []).includes(n); };
 
 function findTeam(q) {
   q = (q || '').trim().toLowerCase();
@@ -162,6 +250,19 @@ async function syncNote() {
   catch (e) { console.error('syncSite:', e.message); return '\n\n⚠️ Could not update the website table: ' + e.message; }
 }
 const announceGroup = () => CFG.groupJid || db.announceGroup || '';
+let reminder = null;
+function startReminder() {
+  if (reminder) return;
+  reminder = setInterval(async () => {
+    try {
+      const hm = new Intl.DateTimeFormat('en-GB', { timeZone: CFG.tz, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date());
+      if (hm !== '09:00' || db.lastRemind === today() || !isOnline || !sock || !announceGroup()) return;
+      const list = db.fixtures.filter(f => f.date === today() && f.sa === null);
+      db.lastRemind = today(); save();
+      if (list.length) await sock.sendMessage(announceGroup(), { text: fixturesText(list, "TODAY'S MATCHES") + '\n\nBe on time! No show = 3 points deducted. ⚽' });
+    } catch (e) { console.error('reminder:', e.message); }
+  }, 60000);
+}
 let lastSiteHash = null, watcher = null;
 function startWatcher() {
   if (watcher) return;
@@ -194,8 +295,8 @@ function fixturesText(list, title) {
 const RULES = `🏆 *KSSR CUP - RULES & NOTICE* 🏆\nPlease read carefully\n\n1️⃣ *NO SHOW*\nIf a player does not come to play, 3 POINTS will be deducted. (Inform 24 hrs before)\n\n2️⃣ *EMERGENCY*\nIf you have an emergency, inform us in the group.\n\n3️⃣ *QUIT / BACK OUT*\n• Backing out of one game = 2 POINTS deducted.\n• Backing out more than two times = SUSPENDED next season.\n\n4️⃣ *TEAM & LOGO*\nUse a unique club logo. Do NOT use the Nepal flag. Team name and logo must match.\n\n5️⃣ *GAME DURATION*\n13 MINUTES.\n\n6️⃣ *PLAYER CONDITION*\nPlayer condition should be NORMAL.\n\n7️⃣ *NO SMART ASSIST*\nDon't use Smart Assist in the game.\n\nSTAY ACTIVE • PLAY FAIR • RESPECT THE GAME\n_KSSR CUP_ ⚽`;
 const WARNING = `⚠️ *KSSR CUP - WARNING RULES* ⚠️\n\n• No show without info = 3 POINTS deducted\n• Backing out 1 game = 2 POINTS deducted\n• Backing out more than two times = SUSPENDED next season\n• Wrong logo / Nepal flag = fix within 24 hrs or action will be taken\n\nPlay fair! Don't back out! ⚽`;
 const TROPHY = `🏆 *KSSR CUP - TROPHY INFO* 🏆\n\n🥇 Winner: Champion Trophy + Cash Prize\n🥈 Runner Up: Trophy + Cash Prize\n⭐ Best Player\n⚽ Top Scorer\n🧤 Best Goalkeeper\n\n👉 Live Trophy Board:\n${CFG.trophy}`;
-const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
-  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11\n!backup • !myid` : '');
+const helpText = admin => `🏆 *KSSR CUP BOT - SEASON ${db.season}* 🏆\n\n*Everyone*\n!register Name | Team - join the cup\n!myteam - your team\n!players - all teams\n!table - live points table\n!stats [Team] - GF, GA, GD, points\n!fixtures - upcoming (!fixtures all)\n!today - today's matches\n!results - latest results\n!next - your next matches\n!rules • !warning • !trophy • !points • !ping` +
+  (admin ? `\n\n*Admin*\n!addplayer Name | Team\n!removeplayer Team\n!genfixtures [perDay] [YYYY-MM-DD]\n!result TeamA 2-1 TeamB\n!move TeamA vs TeamB YYYY-MM-DD\n!deduct Team 3 reason\n!undeduct Team\n!clearresult A vs B\n!rename Old | New\n!resetpoints • !resetfixtures\n!addadmin 97xxxxxxxx • !removeadmin • !admins\n!announce message\n!openreg • !closereg\n!setgroup (run in the group)\n!synctable (push table to website)\n!newseason 11 [clear]\n!backup • !myid` : '');
 
 // ---------- WEB STATUS PAGE ----------
 let sock = null, isOnline = false, qrCode = null, attempts = 0;
@@ -274,15 +375,75 @@ async function handle(m) {
       db.pending[sender] = { name, ts: Date.now() }; save();
       return reply(`Hello ${name} 👋\n📩 Now send your *Team Name* (within 10 minutes).\nSend !cancel to stop.`);
     }
+    case '!stats': {
+      const mine = db.players.find(p => p.id === sender && p.active);
+      const t = findTeam(args) || (mine && findTeam(mine.team));
+      if (!t) return reply('Use: !stats TeamName');
+      const rows = standings(), i = rows.findIndex(r => r.team === t.team), r = rows[i], gd = r.gf - r.ga;
+      const left = db.fixtures.filter(f => f.sa === null && (f.a === t.team || f.b === t.team)).length;
+      return reply(`📈 *${t.team}*\nPosition: ${i + 1} of ${rows.length}\nPlayed ${r.p} | W ${r.w} D ${r.d} L ${r.l}\nGoals For ${r.gf} | Against ${r.ga} | Diff ${gd > 0 ? '+' : ''}${gd}\nPoints ${r.pts}\nMatches left: ${left}`);
+    }
     case '!cancel': delete db.pending[sender]; save(); return reply('Cancelled.');
   }
 
   // ----- Admin only -----
-  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable'];
+  const adminCmds = ['!addplayer', '!removeplayer', '!genfixtures', '!result', '!move', '!deduct', '!openreg', '!closereg', '!newseason', '!backup', '!setgroup', '!synctable', '!addadmin', '!removeadmin', '!admins', '!clearresult', '!undeduct', '!resetpoints', '!resetfixtures', '!rename', '!announce'];
   if (!adminCmds.includes(cmd)) return;
   if (!admin) return reply('⛔ Admin only command.');
 
   switch (cmd) {
+    case '!addadmin': {
+      const n = normNum(args);
+      if (n.length < 8) return reply('Use: !addadmin 9749265643');
+      db.admins = db.admins || [];
+      if (!db.admins.includes(n)) db.admins.push(n);
+      save();
+      return reply(`✅ ${n} is now an admin.\nIf their commands are ignored, ask them to send !myid and use that number instead.`);
+    }
+    case '!removeadmin': {
+      const n = normNum(args);
+      db.admins = (db.admins || []).filter(x => x !== n); save();
+      return reply(CFG.admins.includes(n) ? '⚠️ That number is set on Render (ADMINS). Remove it there.' : `🗑️ ${n} is no longer an admin.`);
+    }
+    case '!admins': return reply('👑 *ADMINS*\nOwner (bot account)\n' + [...CFG.admins, ...(db.admins || [])].join('\n'));
+    case '!clearresult': {
+      const mt = args.match(/^(.+?)\s+vs\s+(.+)$/i);
+      const t1 = mt && findTeam(mt[1]), t2 = mt && findTeam(mt[2]);
+      const f = t1 && t2 && db.fixtures.find(x => pairKey(x.a, x.b) === pairKey(t1.team, t2.team));
+      if (!f) return reply('Use: !clearresult TeamA vs TeamB');
+      f.sa = f.sb = null; save();
+      return reply(`↩️ Result cleared: ${f.a} vs ${f.b} is unplayed again.${await syncNote()}`);
+    }
+    case '!undeduct': {
+      const t = findTeam(args);
+      const i = t ? db.deductions.map(d => d.team).lastIndexOf(t.team) : -1;
+      if (i < 0) return reply('No deduction found. Use: !undeduct Team');
+      const d = db.deductions.splice(i, 1)[0]; save();
+      return reply(`↩️ Removed ${d.pts} point deduction from *${t.team}*.${await syncNote()}`);
+    }
+    case '!resetpoints':
+      db.fixtures.forEach(f => { f.sa = f.sb = null; }); db.deductions = []; save();
+      return reply(`🔄 All results and deductions cleared. Teams and the match schedule are kept.${await syncNote()}`);
+    case '!resetfixtures':
+      db.fixtures = []; save();
+      return reply(`🔄 All fixtures and results deleted. Teams are kept. Run !genfixtures to make a new schedule.${await syncNote()}`);
+    case '!rename': {
+      const [oldN, newN] = args.split('|').map(x => (x || '').trim());
+      const t = findTeam(oldN);
+      if (!t || !newN) return reply('Use: !rename Old Team | New Team');
+      if (activePlayers().some(p => p.team.toLowerCase() === newN.toLowerCase())) return reply('That name is already used.');
+      const old = t.team; t.team = newN.slice(0, 25);
+      db.fixtures.forEach(f => { if (f.a === old) f.a = t.team; if (f.b === old) f.b = t.team; });
+      db.deductions.forEach(d => { if (d.team === old) d.team = t.team; });
+      save();
+      return reply(`✏️ ${old} is now *${t.team}*.${await syncNote()}`);
+    }
+    case '!announce': {
+      if (!args) return reply('Use: !announce your message');
+      if (!announceGroup()) return reply('Run !setgroup inside the KSSR group first.');
+      await sock.sendMessage(announceGroup(), { text: `📢 *KSSR CUP NOTICE*\n\n${args}` });
+      return reply('✅ Sent to the group.');
+    }
     case '!synctable': return reply('🔄 Done.' + await syncNote());
     case '!setgroup':
       if (!from.endsWith('@g.us')) return reply('Type !setgroup inside the KSSR group.');
@@ -321,7 +482,9 @@ async function handle(m) {
       const flip = f.a !== t1.team;
       f.sa = flip ? +mt[3] : +mt[2]; f.sb = flip ? +mt[2] : +mt[3];
       save();
-      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}${await syncNote()}`);
+      const rows = standings();
+      const line = n => { const r = rows.find(x => x.team === n); return r ? `\n${r.team}: P${r.p} GF${r.gf} GA${r.ga} GD${r.gf - r.ga >= 0 ? '+' : ''}${r.gf - r.ga} PTS${r.pts}` : ''; };
+      return reply(`✅ Result saved\n${f.a} ${f.sa}-${f.sb} ${f.b}\n${line(f.a)}${line(f.b)}${await syncNote()}`);
     }
     case '!move': {
       const mt = args.match(/^(.+?)\s+vs\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$/i);
@@ -341,9 +504,17 @@ async function handle(m) {
     }
     case '!newseason': {
       const n = parseInt(args);
-      if (!n) return reply('Use: !newseason 11');
-      db.season = n; db.fixtures = []; db.deductions = []; db.regOpen = true; save();
-      return reply(`🎉 Season ${n} started. Players are kept, fixtures and points reset.\nRun !genfixtures when registration is done.${await syncNote()}`);
+      const clear = /\bclear\b/i.test(args);
+      if (!n) return reply('Use:\n!newseason 11 - keep the teams, reset matches and points\n!newseason 11 clear - delete EVERYTHING including teams (send !backup first)');
+      db.season = n; db.fixtures = []; db.deductions = []; db.regOpen = true; db.nextId = 1;
+      if (clear) {
+        db.players = []; db.pending = {}; save();
+        let note = '\n\n📊 Website table cleared.';
+        try { await putSite([]); } catch (e) { console.error('putSite:', e.message); note = '\n\n⚠️ Could not clear the website table: ' + e.message; }
+        return reply(`🎉 Season ${n} started. ALL teams, fixtures and points are cleared. Registration is OPEN.\nPlayers type: !register Name | Team${note}`);
+      }
+      save();
+      return reply(`🎉 Season ${n} started. Teams are kept, fixtures and points reset.\nRun !genfixtures when registration is done.${await syncNote()}`);
     }
     case '!backup':
       return sock.sendMessage(from, { document: Buffer.from(JSON.stringify(db, null, 2)), mimetype: 'application/json', fileName: `kssr-backup-${today()}.json` });
@@ -368,14 +539,18 @@ async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(CFG.authDir);
   const { version } = await fetchLatestBaileysVersion();
   sock = makeWASocket({ version, auth: state, printQRInTerminal: false, browser: ['KSSR BOT', 'Chrome', '2.0'], syncFullHistory: false });
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => { await saveCreds(); backupAuth(); });
   sock.ev.on('connection.update', async u => {
     if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
-    if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); startWatcher(); }
+    if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); startWatcher(); startReminder(); }
     if (u.connection === 'close') {
       isOnline = false; sock = null;
       const code = u.lastDisconnect?.error?.output?.statusCode;
-      if (code === DisconnectReason.loggedOut) { try { fs.rmSync(CFG.authDir, { recursive: true, force: true }); } catch (e) {} }
+      if (code === DisconnectReason.loggedOut) {
+        try { fs.rmSync(CFG.authDir, { recursive: true, force: true }); } catch (e) {}
+        lastAuthHash = '';
+        if (K) fbReq('DELETE', 'botstate/auth').catch(() => {});
+      }
       const wait = Math.min(5000 * 2 ** attempts++, 60000);
       setTimeout(() => { if (!isOnline) startBot(); }, wait);
     }
@@ -406,4 +581,9 @@ async function startBot() {
 
 process.on('unhandledRejection', e => console.error('Unhandled:', e));
 process.on('uncaughtException', e => console.error('Uncaught:', e));
-startBot();
+(async () => { await restoreState(); startBot(); })();
+
+// Keep Render's free plan awake: the bot pings its own public address every 10 minutes
+if (process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => require('https').get(process.env.RENDER_EXTERNAL_URL + '/health', r => r.resume()).on('error', () => {}), 10 * 60 * 1000);
+}
