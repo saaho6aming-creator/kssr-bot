@@ -66,19 +66,25 @@ async function restoreAuth() {
     }
   } catch (e) { console.error('restoreAuth:', e.message); }
 }
-let lastAuthHash = '';
+let lastAuthHash = '', backingUp = false, again = false, backupTimer = null;
+function scheduleBackup() { clearTimeout(backupTimer); backupTimer = setTimeout(backupAuth, 3000); } // save soon after every change
 async function backupAuth() {
   if (!K || !fs.existsSync(path.join(CFG.authDir, 'creds.json'))) return;
+  if (backingUp) { again = true; return; }
+  backingUp = true;
   try {
     const files = fs.readdirSync(CFG.authDir).sort();
     const plain = files.map(f => [f, fs.readFileSync(path.join(CFG.authDir, f), 'utf8')]);
     const h = crypto.createHash('sha256').update(JSON.stringify(plain)).digest('hex');
-    if (h === lastAuthHash) return;
-    const o = {};
-    plain.forEach(([f, c]) => o[encKey(f)] = enc(c));
-    await fbReq('PUT', 'botstate/auth', o);
-    lastAuthHash = h;
+    if (h !== lastAuthHash) {
+      const o = {};
+      plain.forEach(([f, c]) => o[encKey(f)] = enc(c));
+      await fbReq('PUT', 'botstate/auth', o);
+      lastAuthHash = h;
+    }
   } catch (e) { console.error('backupAuth:', e.message); }
+  backingUp = false;
+  if (again) { again = false; scheduleBackup(); }
 }
 
 // ---------- DATABASE (JSON file, saved after every change) ----------
@@ -553,8 +559,13 @@ async function startBot() {
   if (sock) { try { sock.end(); } catch (e) {} sock = null; }
   const { state, saveCreds } = await useMultiFileAuthState(CFG.authDir);
   const { version } = await fetchLatestBaileysVersion();
+  if (state.keys && typeof state.keys.set === 'function' && !state.keys.__wrapped) {
+    const origSet = state.keys.set.bind(state.keys);
+    state.keys.set = async d => { const r = await origSet(d); scheduleBackup(); return r; };
+    state.keys.__wrapped = true;
+  }
   sock = makeWASocket({ version, auth: state, printQRInTerminal: false, browser: ['KSSR BOT', 'Chrome', '2.0'], syncFullHistory: false });
-  sock.ev.on('creds.update', async () => { await saveCreds(); backupAuth(); });
+  sock.ev.on('creds.update', async () => { await saveCreds(); scheduleBackup(); });
   sock.ev.on('connection.update', async u => {
     if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
     if (u.connection === 'open') { isOnline = true; qrCode = null; attempts = 0; console.log('BOT ONLINE'); startWatcher(); startReminder(); }
@@ -566,6 +577,7 @@ async function startBot() {
         lastAuthHash = '';
         if (K) fbReq('DELETE', 'botstate/auth').catch(() => {});
       }
+      if (code === DisconnectReason.connectionReplaced) { console.log('Another copy of the bot took over this login, staying idle'); return; }
       const wait = Math.min(5000 * 2 ** attempts++, 60000);
       setTimeout(() => { if (!isOnline) startBot(); }, wait);
     }
@@ -594,6 +606,10 @@ async function startBot() {
   });
 }
 
+process.on('SIGTERM', async () => {
+  try { await backupAuth(); if (K) await fbReq('PUT', 'botstate/db', enc(JSON.stringify(db))); } catch (e) {}
+  process.exit(0);
+});
 process.on('unhandledRejection', e => console.error('Unhandled:', e));
 process.on('uncaughtException', e => console.error('Uncaught:', e));
 (async () => { await restoreState(); startBot(); })();
